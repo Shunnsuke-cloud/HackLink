@@ -21,8 +21,15 @@ import {
   User,
   Users,
 } from "lucide-react";
+import type { User as FirebaseUser } from "firebase/auth";
 import type { ReactNode } from "react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  createOrUpdateUserDocument,
+  logoutFromFirebase,
+  signInWithGoogle,
+  subscribeToAuthState,
+} from "./auth";
 import { applications, applicants, chatMessages, recruitments } from "./data";
 import { isFirebaseReady } from "./firebase";
 import type { Application, Page, Recruitment } from "./types";
@@ -69,8 +76,37 @@ function App() {
   const [selectedRecruitment, setSelectedRecruitment] = useState(recruitments[0]);
   const [query, setQuery] = useState("");
   const [skillFilter, setSkillFilter] = useState("すべて");
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
+  const [isAuthLoading, setIsAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState("");
+  const [authNotice, setAuthNotice] = useState("");
   const [draftMessage, setDraftMessage] = useState("");
+
+  useEffect(() => {
+    const unsubscribe = subscribeToAuthState((user) => {
+      setCurrentUser(user);
+      setIsAuthLoading(false);
+
+      if (!user) {
+        return;
+      }
+
+      createOrUpdateUserDocument(user)
+        .then(() => {
+          console.info("Firestore user document synced:", user.uid);
+        })
+        .catch((error) => {
+          console.error("Firestore user document sync failed:", error);
+          setAuthError(
+            error instanceof Error
+              ? error.message
+              : "Firestoreへのユーザー保存に失敗しました。",
+          );
+        });
+    });
+
+    return unsubscribe;
+  }, []);
 
   const filteredRecruitments = useMemo(() => {
     return recruitments.filter((recruitment) => {
@@ -92,13 +128,33 @@ function App() {
     setPage("detail");
   };
 
-  const login = () => {
-    setIsLoggedIn(true);
-    setPage("home");
+  const login = async () => {
+    setAuthError("");
+    setAuthNotice("");
+
+    try {
+      setIsAuthLoading(true);
+      const user = await signInWithGoogle();
+      setAuthNotice("Firestoreにユーザー情報を保存しています...");
+      await createOrUpdateUserDocument(user);
+      setAuthNotice("");
+      setPage("home");
+    } catch (error) {
+      setAuthError(
+        error instanceof Error
+          ? error.message
+          : "ログインに失敗しました。もう一度お試しください。",
+      );
+    } finally {
+      setIsAuthLoading(false);
+    }
   };
 
-  const logout = () => {
-    setIsLoggedIn(false);
+  const logout = async () => {
+    setAuthError("");
+    setAuthNotice("");
+    await logoutFromFirebase();
+    setCurrentUser(null);
     setPage("top");
   };
 
@@ -113,13 +169,21 @@ function App() {
   }
 
   if (page === "login") {
-    return <LoginPage onLogin={login} onBack={() => navigate("top")} />;
+    return (
+      <LoginPage
+        authError={authError}
+        authNotice={authNotice}
+        isLoading={isAuthLoading}
+        onLogin={login}
+        onBack={() => navigate("top")}
+      />
+    );
   }
 
   return (
     <AppShell
       page={page}
-      isLoggedIn={isLoggedIn}
+      currentUser={currentUser}
       onNavigate={navigate}
       onLogout={logout}
     >
@@ -150,7 +214,10 @@ function App() {
       )}
       {page === "create" && <CreateRecruitmentPage />}
       {page === "profile" && (
-        <ProfilePage onEdit={() => navigate("profileEdit")} />
+        <ProfilePage
+          currentUser={currentUser}
+          onEdit={() => navigate("profileEdit")}
+        />
       )}
       {page === "profileEdit" && (
         <ProfileEditPage onSave={() => navigate("profile")} />
@@ -297,9 +364,15 @@ function TopPage({
 }
 
 function LoginPage({
+  authError,
+  authNotice,
+  isLoading,
   onLogin,
   onBack,
 }: {
+  authError: string;
+  authNotice: string;
+  isLoading: boolean;
   onLogin: () => void;
   onBack: () => void;
 }) {
@@ -318,13 +391,14 @@ function LoginPage({
 
         <button
           className="mt-8 flex h-12 w-full items-center justify-center gap-3 rounded-md border border-line bg-white text-sm font-bold transition hover:bg-slate-50"
+          disabled={isLoading || !isFirebaseReady}
           onClick={onLogin}
           type="button"
         >
           <span className="grid h-6 w-6 place-items-center rounded-full bg-white text-lg font-black text-brand-600">
             G
           </span>
-          Googleでログイン
+          {isLoading ? "ログイン中..." : "Googleでログイン"}
         </button>
 
         <div className="my-6 flex items-center gap-3 text-xs text-slate-400">
@@ -345,9 +419,24 @@ function LoginPage({
             type="password"
           />
         </label>
-        <button className="btn-primary mt-3 w-full" onClick={onLogin} type="button">
-          ログイン
+        <button
+          className="btn-primary mt-3 w-full disabled:cursor-not-allowed disabled:bg-slate-300"
+          disabled={isLoading || !isFirebaseReady}
+          onClick={onLogin}
+          type="button"
+        >
+          {isLoading ? "ログイン中..." : "ログイン"}
         </button>
+        {authError && (
+          <p className="mt-4 rounded-md bg-rose-50 px-3 py-2 text-sm font-bold text-rose-600">
+            {authError}
+          </p>
+        )}
+        {authNotice && (
+          <p className="mt-4 rounded-md bg-brand-50 px-3 py-2 text-sm font-bold text-brand-700">
+            {authNotice}
+          </p>
+        )}
         <p className="mt-6 text-center text-sm text-slate-500">
           アカウントをお持ちでない方は{" "}
           <button className="font-bold text-brand-700" type="button">
@@ -364,13 +453,13 @@ function LoginPage({
 
 function AppShell({
   page,
-  isLoggedIn,
+  currentUser,
   onNavigate,
   onLogout,
   children,
 }: {
   page: Page;
-  isLoggedIn: boolean;
+  currentUser: FirebaseUser | null;
   onNavigate: (page: Page) => void;
   onLogout: () => void;
   children: ReactNode;
@@ -435,9 +524,17 @@ function AppShell({
                 onClick={() => onNavigate("profile")}
                 type="button"
               >
-                <User size={18} />
+                {currentUser?.photoURL ? (
+                  <img
+                    alt={currentUser.displayName ?? "ユーザー"}
+                    className="h-10 w-10 rounded-full object-cover"
+                    src={currentUser.photoURL}
+                  />
+                ) : (
+                  <User size={18} />
+                )}
               </button>
-              {isLoggedIn && (
+              {currentUser && (
                 <button
                   className="hidden h-10 items-center gap-2 rounded-md border border-line px-3 text-sm font-bold text-slate-600 sm:inline-flex"
                   onClick={onLogout}
@@ -735,18 +832,36 @@ function CreateRecruitmentPage() {
   );
 }
 
-function ProfilePage({ onEdit }: { onEdit: () => void }) {
+function ProfilePage({
+  currentUser,
+  onEdit,
+}: {
+  currentUser: FirebaseUser | null;
+  onEdit: () => void;
+}) {
   return (
     <section className="panel p-6">
       <div className="flex flex-col gap-6 sm:flex-row sm:items-start">
         <div className="grid h-24 w-24 shrink-0 place-items-center rounded-full bg-brand-100 text-brand-700">
-          <User size={42} />
+          {currentUser?.photoURL ? (
+            <img
+              alt={currentUser.displayName ?? "ユーザー"}
+              className="h-24 w-24 rounded-full object-cover"
+              src={currentUser.photoURL}
+            />
+          ) : (
+            <User size={42} />
+          )}
         </div>
         <div className="flex-1">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
             <div>
-              <h2 className="text-2xl font-black">山田 花子</h2>
-              <p className="mt-1 text-slate-500">@hanako_dev</p>
+              <h2 className="text-2xl font-black">
+                {currentUser?.displayName ?? "山田 花子"}
+              </h2>
+              <p className="mt-1 text-slate-500">
+                {currentUser?.email ?? "@hanako_dev"}
+              </p>
             </div>
             <button className="btn-secondary" onClick={onEdit} type="button">
               <Edit3 size={16} />
